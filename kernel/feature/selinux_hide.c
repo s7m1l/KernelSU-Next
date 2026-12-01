@@ -386,11 +386,26 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
         goto passthrough;
     }
 
-    /* access transaction: decide before touching the real handler */
-    if (ksu_should_hide_context(kbuf)) {
-        pr_info_ratelimited("selinux_hide: access masked: %.40s\n", kbuf);
-        return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
-                                    orig_sel_write);
+    /*
+     * access transaction: decide before touching the real handler.
+     * The stock parser consumes only "scon tcon tclass" and ignores
+     * every trailing byte, so scan exactly those two context fields.
+     * A hidden token in the ignored tail must not flip the result:
+     * Duck Detector appends ":ksu:"/:ksu_file:" tails and treats any
+     * deviation from the stock decision as an implementation anomaly.
+     */
+    {
+        char scon[128], tcon[128], pair[260];
+
+        if (sscanf(kbuf, "%127s %127s", scon, tcon) == 2) {
+            snprintf(pair, sizeof(pair), "%s %s", scon, tcon);
+            if (ksu_should_hide_context(pair)) {
+                pr_info_ratelimited("selinux_hide: access masked: %.40s\n",
+                                    kbuf);
+                return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
+                                            orig_sel_write);
+            }
+        }
     }
 
     ret = orig_sel_write(file, ubuf, size, pos);
