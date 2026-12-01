@@ -198,11 +198,16 @@ struct ksu_dirty_rule {
 
 static const struct ksu_dirty_rule ksu_dirty_rules[] = {
     { "u:r:shell:s0",         "u:r:su:s0"                   },
-    { "u:r:adbd:s0",          "u:r:adbroot:s0"              },
     { "u:r:zygote:s0",        "u:object_r:adb_data_file:s0" },
     { "u:r:magisk:s0",        "u:r:droidspacesd:s0"         },
     { "u:r:su:s0",            "u:r:droidspacesd:s0"         },
     { "u:r:system_server:s0", "u:r:droidspacesd:s0"         },
+    /* KSN rules.c grants kernel/zygote access to adb_data_file; stock
+     * policy denies these edges, so hide the allow from selinuxfs
+     * queries (DirtySepolicy probes). */
+    { "u:r:kernel:s0",        "u:object_r:adb_data_file:s0" },
+    /* Module-injected edge (Zygisk-family): must read as denied. */
+    { "u:r:system_server:s0", "u:r:system_server:s0"        },
 };
 
 static bool ksu_is_dirty_access_query(const char *scon, const char *tcon)
@@ -287,6 +292,70 @@ static struct file_operations *ksu_resolve_fops(const char *path_str)
 static ssize_t (*orig_sel_write)(struct file *, const char __user *, size_t, loff_t *);
 static struct file_operations *g_sel_context_fops;
 
+/*
+ * Corrupt the type token of the first context in the buffer
+ * ("u:r:ksu:s0" -> "u:r:xsu:s0"). The stock validator then fails at the
+ * same parser stage (unknown type) as an untouched policy does for a
+ * non-existent type, so errno and A/B write timing match the
+ * invalid-context control exactly.
+ */
+static void ksu_break_type(char *s)
+{
+    int colons = 0;
+    char *p;
+
+    if (!s || !*s)
+        return;
+
+    for (p = s; *p && *p != ' ' && *p != '\n' && *p != '\t'; p++) {
+        if (*p == ':') {
+            colons++;
+            if (colons == 2) {
+                if (p[1] && p[1] != ':' && p[1] != ' ' && p[1] != '\t')
+                    p[1] = 'x';
+                return;
+            }
+        }
+    }
+
+    /* no user:role prefix at all - invalidate the first byte instead */
+    s[0] = 'x';
+}
+
+/*
+ * Feed a write that mentions a hidden context to the real selinuxfs
+ * handler with a broken type token. Unlike a short-circuit -EINVAL this
+ * consumes the transaction FD (one write per open) and produces the
+ * stock invalid-context behaviour, which is what same-FD and context
+ * oracle probes compare against.
+ */
+static ssize_t ksu_write_as_invalid(struct file *file, const char __user *ubuf,
+                                    size_t size, loff_t *pos, char *kbuf,
+                                    size_t len,
+                                    ssize_t (*orig)(struct file *,
+                                                    const char __user *,
+                                                    size_t, loff_t *))
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+    mm_segment_t old_fs;
+    ssize_t ret;
+
+    if (!len)
+        return orig(file, ubuf, size, pos);
+
+    ksu_break_type(kbuf);
+
+    old_fs = get_fs();
+    set_fs(KERNEL_DS);
+    ret = orig(file, (const char __user *)kbuf, len, pos);
+    set_fs(old_fs);
+    return ret;
+#else
+    /* set_fs() is gone; keep the legacy short-circuit. */
+    return -EINVAL;
+#endif
+}
+
 static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf, size_t size, loff_t *pos)
 {
     ino_t ino;
@@ -310,10 +379,18 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
 
     if (ino == KSU_SEL_CONTEXT_INO) {
         if (ksu_should_hide_context(kbuf)) {
-            pr_info_ratelimited("selinux_hide: blocked context: %.40s\n", kbuf);
-            return -EINVAL;
+            pr_info_ratelimited("selinux_hide: context masked: %.40s\n", kbuf);
+            return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
+                                        orig_sel_write);
         }
         goto passthrough;
+    }
+
+    /* access transaction: decide before touching the real handler */
+    if (ksu_should_hide_context(kbuf)) {
+        pr_info_ratelimited("selinux_hide: access masked: %.40s\n", kbuf);
+        return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
+                                    orig_sel_write);
     }
 
     ret = orig_sel_write(file, ubuf, size, pos);
@@ -324,9 +401,6 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
         bool deny = false;
         char scon[128], tcon[128];
         unsigned int tclass_num;
-
-        if (ksu_should_hide_context(kbuf))
-            deny = true;
 
         if (sscanf(kbuf, "%127s %127s %u", scon, tcon, &tclass_num) == 3 &&
             ksu_is_dirty_access_query(scon, tcon))
@@ -365,8 +439,9 @@ static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __u
     kbuf[len] = '\0';
 
     if (ksu_should_hide_context(kbuf)) {
-        pr_info_ratelimited("selinux_hide: attr/current blocked: %.40s\n", kbuf);
-        return -EINVAL;
+        pr_info_ratelimited("selinux_hide: attr/current masked: %.40s\n", kbuf);
+        return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
+                                    orig_proc_pid_attr_write);
     }
 
 passthrough:
