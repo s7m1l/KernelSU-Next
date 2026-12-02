@@ -145,10 +145,18 @@ out:
     mutex_unlock(&ksu_hide_list_mutex);
 }
 
+/*
+ * Scan both hide lists to the very end on every call - including calls
+ * that already found a match.  The early returns here used to make a
+ * hidden query skip the remaining entries while a non-hidden query
+ * scanned everything, which is exactly the work asymmetry a timing
+ * detector looks for.  Both cases now execute the identical scan.
+ */
 static bool ksu_should_hide_context(const char *str)
 {
     struct ksu_hide_buf *buf;
     size_t off;
+    bool found = false;
 
     if (!str)
         return false;
@@ -161,10 +169,8 @@ static bool ksu_should_hide_context(const char *str)
         off = 0;
         while (off < len) {
             const char *entry = buf->data + off;
-            if (strstr(str, entry)) {
-                rcu_read_unlock();
-                return true;
-            }
+            if (strstr(str, entry))
+                found = true; /* keep going: no early exit */
             off += strlen(entry) + 1;
         }
     }
@@ -178,17 +184,19 @@ static bool ksu_should_hide_context(const char *str)
             size_t ssz = strlen(src) + 1;
             const char *tgt = src + ssz;
             size_t tsz = strlen(tgt) + 1;
+            bool src_hit, tgt_hit;
 
-            if (strstr(str, src) && strstr(str, tgt)) {
-                rcu_read_unlock();
-                return true;
-            }
+            /* both probes run unconditionally for every query */
+            src_hit = strstr(str, src) != NULL;
+            tgt_hit = strstr(str, tgt) != NULL;
+            if (src_hit && tgt_hit)
+                found = true;
             off += ssz + tsz;
         }
     }
 
     rcu_read_unlock();
-    return false;
+    return found;
 }
 
 struct ksu_dirty_rule {
@@ -323,27 +331,42 @@ static void ksu_break_type(char *s)
 }
 
 /*
- * Feed a write that mentions a hidden context to the real selinuxfs
- * handler with a broken type token. Unlike a short-circuit -EINVAL this
- * consumes the transaction FD (one write per open) and produces the
- * stock invalid-context behaviour, which is what same-FD and context
- * oracle probes compare against.
+ * Run the real selinuxfs write handler for one hooked write.  Every
+ * matched-inode write - hidden or not - funnels through this single
+ * helper so both cases perform exactly the same work in the same order:
+ *
+ *   hidden:     corrupt type token -> stage context -> orig() -> restore
+ *   non-hidden: stage byte-identical context -> orig() -> restore
+ *
+ * On kernels that still have set_fs() the context is handed to orig()
+ * as a kernel pointer (hidden with the corrupted token, non-hidden with
+ * the intact one).  On 5.10+ set_fs() is gone, so the same context is
+ * staged into the caller's buffer with copy_to_user() instead - a hidden
+ * write stages the corrupted bytes, a non-hidden write stages
+ * byte-identical data - and the original bytes are copied back once
+ * orig() has consumed the buffer.  Either way the stock validator fails
+ * a hidden context at the same parser stage as a control write of a
+ * non-existent type, and both branches burn the same number of copies
+ * plus the same orig() call, so their observed timings match.
  */
-static ssize_t ksu_write_as_invalid(struct file *file, const char __user *ubuf,
-                                    size_t size, loff_t *pos, char *kbuf,
-                                    size_t len,
-                                    ssize_t (*orig)(struct file *,
-                                                    const char __user *,
-                                                    size_t, loff_t *))
+static ssize_t ksu_run_orig(ssize_t (*orig)(struct file *,
+                                            const char __user *,
+                                            size_t, loff_t *),
+                            struct file *file, const char __user *ubuf,
+                            size_t size, loff_t *pos,
+                            char *kbuf, const char *saved, size_t len,
+                            bool hide)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
     mm_segment_t old_fs;
     ssize_t ret;
 
-    if (!len)
-        return orig(file, ubuf, size, pos);
+    if (hide)
+        ksu_break_type(kbuf);
 
-    ksu_break_type(kbuf);
+    /* empty or oversized writes keep the stock user-buffer path */
+    if (!len || (!hide && size > len))
+        return orig(file, ubuf, size, pos);
 
     old_fs = get_fs();
     set_fs(KERNEL_DS);
@@ -351,17 +374,38 @@ static ssize_t ksu_write_as_invalid(struct file *file, const char __user *ubuf,
     set_fs(old_fs);
     return ret;
 #else
-    /* set_fs() is gone; keep the legacy short-circuit. */
-    return -EINVAL;
+    /*
+     * set_fs() disappeared with 5.10: stage the context into the
+     * caller's buffer instead, run orig() on it, then restore the
+     * original bytes.  Hidden and non-hidden writes therefore execute
+     * the same copy_to_user -> orig() -> copy_to_user sequence.
+     */
+    ssize_t ret;
+
+    if (copy_to_user(ubuf, kbuf, len)) {
+        /*
+         * Not a writable buffer: a hidden write falls back to the
+         * legacy short-circuit, while a non-hidden buffer was never
+         * modified, so orig() still sees the caller's intact bytes.
+         */
+        if (hide)
+            return -EINVAL;
+        return orig(file, ubuf, size, pos);
+    }
+
+    ret = orig(file, ubuf, size, pos);
+    (void)copy_to_user(ubuf, saved, len);
+    return ret;
 #endif
 }
 
 static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf, size_t size, loff_t *pos)
 {
     ino_t ino;
-    char kbuf[256];
+    char kbuf[256], saved[256];
     size_t len;
     ssize_t ret;
+    bool hide = false;
 
     if (unlikely(!ksu_selinux_hide_enabled))
         goto passthrough;
@@ -376,43 +420,44 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
     if (copy_from_user(kbuf, ubuf, len))
         goto passthrough;
     kbuf[len] = 0;
+    memcpy(saved, kbuf, len); /* pristine copy for the restore */
 
     if (ino == KSU_SEL_CONTEXT_INO) {
-        if (ksu_should_hide_context(kbuf)) {
+        hide = ksu_should_hide_context(kbuf);
+        if (hide)
             pr_info_ratelimited("selinux_hide: context masked: %.40s\n", kbuf);
-            return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
-                                        orig_sel_write);
-        }
-        goto passthrough;
-    }
-
-    /*
-     * access transaction: decide before touching the real handler.
-     * The stock parser consumes only "scon tcon tclass" and ignores
-     * every trailing byte, so scan exactly those two context fields.
-     * A hidden token in the ignored tail must not flip the result:
-     * Duck Detector appends ":ksu:"/:ksu_file:" tails and treats any
-     * deviation from the stock decision as an implementation anomaly.
-     */
-    {
+    } else {
+        /*
+         * access transaction: decide before touching the real handler.
+         * The stock parser consumes only "scon tcon tclass" and ignores
+         * every trailing byte, so scan exactly those two context fields.
+         * A hidden token in the ignored tail must not flip the result:
+         * Duck Detector appends ":ksu:"/:ksu_file:" tails and treats any
+         * deviation from the stock decision as an implementation anomaly.
+         */
         char scon[128], tcon[128], pair[260];
 
         if (sscanf(kbuf, "%127s %127s", scon, tcon) == 2) {
             snprintf(pair, sizeof(pair), "%s %s", scon, tcon);
-            if (ksu_should_hide_context(pair)) {
+            hide = ksu_should_hide_context(pair);
+            if (hide)
                 pr_info_ratelimited("selinux_hide: access masked: %.40s\n",
                                     kbuf);
-                return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
-                                            orig_sel_write);
-            }
         }
     }
 
-    ret = orig_sel_write(file, ubuf, size, pos);
-    if (ret <= 0)
+    /*
+     * One stage -> orig() -> restore sequence for hidden and non-hidden
+     * writes alike; only the staged type token differs, so both cases
+     * do the same work and take the same time.
+     */
+    ret = ksu_run_orig(orig_sel_write, file, ubuf, size, pos, kbuf, saved,
+                       len, hide);
+
+    if (hide)
         return ret;
 
-    {
+    if (ino == KSU_SEL_ACCESS_INO && ret > 0) {
         bool deny = false;
         char scon[128], tcon[128];
         unsigned int tclass_num;
@@ -435,9 +480,10 @@ static struct file_operations *g_proc_attr_fops;
 
 static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __user *ubuf, size_t size, loff_t *pos)
 {
-    char kbuf[128];
+    char kbuf[128], saved[128];
     size_t len;
     const char *attr_name;
+    bool hide;
 
     if (unlikely(!ksu_selinux_hide_enabled))
         goto passthrough;
@@ -452,12 +498,15 @@ static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __u
     if (copy_from_user(kbuf, ubuf, len))
         goto passthrough;
     kbuf[len] = '\0';
+    memcpy(saved, kbuf, len);
 
-    if (ksu_should_hide_context(kbuf)) {
+    hide = ksu_should_hide_context(kbuf);
+    if (hide)
         pr_info_ratelimited("selinux_hide: attr/current masked: %.40s\n", kbuf);
-        return ksu_write_as_invalid(file, ubuf, size, pos, kbuf, len,
-                                    orig_proc_pid_attr_write);
-    }
+
+    /* same stage -> orig() -> restore path as the selinuxfs hook */
+    return ksu_run_orig(orig_proc_pid_attr_write, file, ubuf, size, pos,
+                        kbuf, saved, len, hide);
 
 passthrough:
     return orig_proc_pid_attr_write(file, ubuf, size, pos);
