@@ -301,6 +301,14 @@ static ssize_t (*orig_sel_write)(struct file *, const char __user *, size_t, lof
 static struct file_operations *g_sel_context_fops;
 
 /*
+ * r7: sink for the control-path scratch parse in ksu_run_orig().  The
+ * volatile store keeps the memcpy()+ksu_break_type() work on the
+ * non-hidden path from being optimized away, so both sides of a timing
+ * A/B write measurement burn the same cycles.
+ */
+static volatile char ksu_scratch_taint;
+
+/*
  * Corrupt the type token of the first context in the buffer
  * ("u:r:ksu:s0" -> "u:r:xsu:s0"). The stock validator then fails at the
  * same parser stage (unknown type) as an untouched policy does for a
@@ -361,8 +369,24 @@ static ssize_t ksu_run_orig(ssize_t (*orig)(struct file *,
     mm_segment_t old_fs;
     ssize_t ret;
 
-    if (hide)
+    /*
+     * r7: the type-break parse used to run only on the hidden branch,
+     * which left a measurable ~100 ns bias towards slower hidden
+     * writes.  Both branches now execute the same parse: the hidden
+     * write corrupts the real buffer, the control write corrupts a
+     * scratch copy that orig() never sees - so valid contexts still
+     * pass through byte-identical.
+     */
+    if (hide) {
         ksu_break_type(kbuf);
+    } else {
+        char scratch[256];
+
+        memcpy(scratch, kbuf, len);
+        scratch[len] = '\0';
+        ksu_break_type(scratch);
+        ksu_scratch_taint = scratch[0];
+    }
 
     /* empty or oversized writes keep the stock user-buffer path */
     if (!len || (!hide && size > len))
@@ -424,8 +448,8 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
 
     if (ino == KSU_SEL_CONTEXT_INO) {
         hide = ksu_should_hide_context(kbuf);
-        if (hide)
-            pr_info_ratelimited("selinux_hide: context masked: %.40s\n", kbuf);
+        /* r7: no printk here - logging only on this branch was a
+         * measurable timing tell against the control write. */
     } else {
         /*
          * access transaction: decide before touching the real handler.
@@ -440,9 +464,6 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
         if (sscanf(kbuf, "%127s %127s", scon, tcon) == 2) {
             snprintf(pair, sizeof(pair), "%s %s", scon, tcon);
             hide = ksu_should_hide_context(pair);
-            if (hide)
-                pr_info_ratelimited("selinux_hide: access masked: %.40s\n",
-                                    kbuf);
         }
     }
 
@@ -501,8 +522,9 @@ static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __u
     memcpy(saved, kbuf, len);
 
     hide = ksu_should_hide_context(kbuf);
-    if (hide)
-        pr_info_ratelimited("selinux_hide: attr/current masked: %.40s\n", kbuf);
+
+    /* same stage -> orig() -> restore path as the selinuxfs hook
+     * (r7: printk removed from this branch for timing parity) */
 
     /* same stage -> orig() -> restore path as the selinuxfs hook */
     return ksu_run_orig(orig_proc_pid_attr_write, file, ubuf, size, pos,
