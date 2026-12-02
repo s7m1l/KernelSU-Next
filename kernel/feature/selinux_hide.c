@@ -370,15 +370,25 @@ static ssize_t ksu_run_orig(ssize_t (*orig)(struct file *,
     ssize_t ret;
 
     /*
-     * r7: the type-break parse used to run only on the hidden branch,
-     * which left a measurable ~100 ns bias towards slower hidden
-     * writes.  Both branches now execute the same parse: the hidden
-     * write corrupts the real buffer, the control write corrupts a
-     * scratch copy that orig() never sees - so valid contexts still
-     * pass through byte-identical.
+     * r8: both branches execute an identical work sequence:
+     *
+     *   hidden:     break_type(real kbuf) + memcpy(scratch) + taint store
+     *   non-hidden: memcpy(scratch) + break_type(scratch) + taint store
+     *
+     * r7 gave the control branch the extra memcpy/taint but left the hidden
+     * branch with only the parse, which flipped the residual bias from
+     * +104 ns (r6) to -104 ns (r7).  A +/-100 ns offset is enough to push
+     * the dominant direction from ~67% to ~74% of pairs - within a whisker
+     * of the detector's 75% (3x) danger threshold.  With the work equal on
+     * both sides the pair counts should sit near 50/50, far from the limit.
      */
     if (hide) {
+        char scratch[256];
+
         ksu_break_type(kbuf);
+        memcpy(scratch, kbuf, len);
+        scratch[len] = '\0';
+        ksu_scratch_taint = scratch[0];
     } else {
         char scratch[256];
 
